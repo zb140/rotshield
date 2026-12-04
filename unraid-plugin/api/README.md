@@ -37,5 +37,11 @@ This component is specific to Unraid and is intentionally separated
 from the core RotShield implementation. Nonraid installations do
 not require it.
 
-Installation and registration persistence are currently handled
-separately from the core plugin.
+To include the compiled API payload in the plugin archive, run
+`bash plugins/source/rotshield/pkg_build.sh --with-api` after staging the
+core runtime files. This option runs `npm ci` and `npm run build` in an
+isolated temporary directory; the default package does not require Node.js.
+The personal release workflow enables this option. The archive contains
+`/usr/local/emhttp/plugins/rotshield/api/package.json` and `api/dist/`,
+not `node_modules`. Including the payload does not register or activate it;
+installation and registration persistence are handled separately.

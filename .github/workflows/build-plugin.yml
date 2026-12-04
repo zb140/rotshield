@@ -91,10 +91,20 @@ jobs:
           (root / 'build-info.json').write_text(json.dumps(info, indent=2, sort_keys=True) + '\n')
           PY
 
+      - name: Set up Node.js for optional API payload
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: unraid-plugin/api/package-lock.json
+
+      - name: Packaging allowlist regressions
+        run: python3 tests/packaging_test.py
+
       - name: Package bundle (.txz)
         run: |
           cd plugins/source/rotshield
-          bash pkg_build.sh
+          bash pkg_build.sh --with-api
           ls -l ../../archive/
 
       - name: Generate SHA-256-pinned release manifest

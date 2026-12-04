@@ -17,9 +17,24 @@
 # scrub-rs binary is copied into
 #   usr/local/emhttp/plugins/rotshield/bin/
 # by CI (build-plugin.yml) before this script runs, so it is bundled.
-# Test tools and unfinished API files are not in the runtime allowlist.
+# Optional API payload: bash pkg_build.sh --with-api (requires Node.js/npm).
+# The default core package requires neither and excludes the API.
 
 set -eu
+
+with_api=false
+case "${1:-}" in
+'') ;;
+--with-api) with_api=true ;;
+*)
+    echo "Usage: $0 [--with-api]" >&2
+    exit 2
+    ;;
+esac
+if [ "$#" -gt 1 ]; then
+    echo "Usage: $0 [--with-api]" >&2
+    exit 2
+fi
 
 DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 PLUGIN_DIR="$(dirname "$(dirname "${DIR}")")" # .../plugin
@@ -57,7 +72,7 @@ cd "$DIR" || {
     exit 1
 }
 # Adding a runtime file requires an intentional packaging change. In particular,
-# do not package local test harnesses or unfinished API work from a dirty tree.
+# do not package local test harnesses or API build dependencies.
 runtime="usr/local/emhttp/plugins/rotshield"
 files=(
     etc/rc.d/rc.rotshield
@@ -84,6 +99,19 @@ for path in "${files[@]}"; do
     }
     cp --parents -f "$path" "$tmpdir/"
 done
+
+if "$with_api"; then
+    api_src="${PLUGIN_DIR}/../unraid-plugin/api"
+    api_build="$tmpdir/api-build"
+    api_payload="$tmpdir/$runtime/api"
+    mkdir -p "$api_build" "$api_payload/dist"
+    cp "$api_src/package.json" "$api_src/package-lock.json" "$api_src/tsconfig.json" "$api_build/"
+    cp -R "$api_src/src" "$api_build/src"
+    (cd "$api_build" && npm ci && npm run build)
+    cp "$api_build/package.json" "$api_payload/package.json"
+    cp "$api_build/dist/index.js" "$api_build/dist/index.d.ts" "$api_payload/dist/"
+    rm -rf "$api_build"
+fi
 cd "$tmpdir" || {
     echo "FATAL: cannot cd to $tmpdir"
     exit 1
