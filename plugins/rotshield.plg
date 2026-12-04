@@ -3,8 +3,8 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name          "rotshield">
 <!ENTITY author        "digi-deity">
-<!ENTITY version       "2026.12.03a">
-<!ENTITY bundleversion "2026.12.03a">
+<!ENTITY version       "2026.12.04a">
+<!ENTITY bundleversion "2026.12.04a">
 <!ENTITY launch        "Utilities/rotshield">
 <!ENTITY pluginURL     "https://github.com/zb140/rotshield/releases/download/v&version;/rotshield.plg">
 <!ENTITY bundlefile    "rotshield-&version;-x86_64-1.txz">
@@ -18,6 +18,12 @@
 
 <CHANGES>
 ##&name;
+
+###2026.12.04a — API registration correction
+- Register the validated exact API extension version instead of a wildcard.
+- Exercise activation against a CLI fixture that reports host manifest versions.
+- Distinguish service state, plugin listing, registration, and PID stabilization failures.
+- No changes to scanner or scheduling behavior.
 
 ###2026.12.03a — Scheduling and API persistence
 - Fix scheduled scans and notification monitoring using native Unraid cron integration.
