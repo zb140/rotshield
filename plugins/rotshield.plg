@@ -3,8 +3,8 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name          "rotshield">
 <!ENTITY author        "digi-deity">
-<!ENTITY version       "2026.11.24a">
-<!ENTITY bundleversion "2026.11.24a">
+<!ENTITY version       "2026.12.03a">
+<!ENTITY bundleversion "2026.12.03a">
 <!ENTITY launch        "Utilities/rotshield">
 <!ENTITY pluginURL     "https://github.com/zb140/rotshield/releases/download/v&version;/rotshield.plg">
 <!ENTITY bundlefile    "rotshield-&version;-x86_64-1.txz">
@@ -18,6 +18,14 @@
 
 <CHANGES>
 ##&name;
+
+###2026.12.03a — Scheduling and API persistence
+- Fix scheduled scans and notification monitoring using native Unraid cron integration.
+- Retain conventional cron support on systems without Unraid's update_cron.
+- Package the optional Unraid API extension using a reproducible build.
+- Automatically reconcile API extension registration and dependency archive persistence.
+- Add compatibility checks, activation verification, and rollback for API lifecycle changes.
+  - No changes to scanner or parity repair behavior.
 
 ###2026.11.24a — API-support build
 - Persist latest per-disk scan outcomes and counters in results.json, keyed by stable array disk identity.
