@@ -75,7 +75,7 @@ class LifecycleTest(unittest.TestCase):
 echo "$*" >> "$TEST_LOG"
 case "$1" in
 
-plugins) [ "$2" = list ] || exit 2; echo other; [ ! -d "$TEST_NODES/unraid-api-plugin-rotshield" ] || echo "${TEST_PLUGIN_VERSION:-unraid-api-plugin-rotshield@0.2.0}" ;;
+plugins) [ "$2" = list ] || exit 2; jq -r --slurpfile manifest "$TEST_MANIFEST" '\''"Installed plugins:", (.plugins[] as $name | ($manifest[0].peerDependencies[$name] // $manifest[0].dependencies[$name] // empty) as $version | "☑️ \\($name)@\\($version)")'\'' "$TEST_CONFIG" ;;
 stop) rm -f "$TEST_RUNNING" ;;
 start) touch "$TEST_RUNNING"; if [ -f "$TEST_FAIL" ]; then rm "$TEST_FAIL"; exit 1; fi ;;
 *) exit 2 ;;
@@ -102,6 +102,8 @@ if [ -f "$TEST_RUNNING" ]; then echo '[{"name":"unraid-api","pid":123,"pm2_env":
             os.environ,
             ROTSHIELD_API_TEST_ROOT=str(self.root),
             TEST_NODES=str(self.nodes),
+            TEST_MANIFEST=str(self.home / "package.json"),
+            TEST_CONFIG=str(self.config),
             TEST_PM2_HOME=str(self.root / "var/log/.pm2"),
             TEST_PM2_LOG=str(self.root / "pm2.log"),
             TEST_PM2_SEQUENCE=str(self.root / "pm2-sequence"),
@@ -213,7 +215,8 @@ if [ -f "$TEST_RUNNING" ]; then echo '[{"name":"unraid-api","pid":123,"pm2_env":
             )
         )
         original = self.archive.read_bytes()
-        self.run_action("install", False)
+        result = self.run_action("install", False)
+        self.assertIn("plugin-list command failure", result.stderr)
         self.assertEqual(self.archive.read_bytes(), original)
         self.assertTrue(self.running.exists())
         self.assertFalse((self.nodes / NAME).exists())
@@ -282,8 +285,13 @@ if [ -f "$TEST_RUNNING" ]; then echo '[{"name":"unraid-api","pid":123,"pm2_env":
 
     def test_exact_plugin_version_required(self):
         self.running.touch()
-        self.env["TEST_PLUGIN_VERSION"] = NAME + "@0.2.01"
-        self.run_action("install", False)
+        self.cli.write_text(
+            self.cli.read_text().replace(
+                '"☑️ \\($name)@\\($version)"', '"☑️ \\($name)@0.2.01"'
+            )
+        )
+        result = self.run_action("install", False)
+        self.assertIn("registration/version mismatch", result.stderr)
         self.assertFalse((self.nodes / NAME).exists())
         log = (self.root / "cli.log").read_text().splitlines()
         self.assertIn("plugins list", log)
@@ -297,6 +305,61 @@ if [ -f "$TEST_RUNNING" ]; then echo '[{"name":"unraid-api","pid":123,"pm2_env":
         actions = [line for line in log if line in ("start", "stop")]
         self.assertEqual(actions, ["stop", "start", "stop", "start"])
         self.assertGreaterEqual((self.root / "pm2.log").read_text().count("jlist"), 2)
+        self.assertTrue(self.running.exists())
+
+    def test_wildcard_registration_reconciles_and_repeats_without_changes(self):
+        self.running.touch()
+        self.run_action("install")
+        manifest = self.home / "package.json"
+        obj = json.loads(manifest.read_text())
+        obj["peerDependencies"][NAME] = "*"
+        manifest.write_text(json.dumps(obj))
+        listed = subprocess.check_output(
+            [str(self.cli), "plugins", "list"], env=self.env, text=True
+        )
+        self.assertIn(NAME + "@*", listed)
+        archive = self.archive.stat()
+        target = (self.nodes / NAME).stat()
+        self.run_action("install")
+        self.assertEqual(
+            json.loads(manifest.read_text())["peerDependencies"][NAME], "0.2.0"
+        )
+        self.assertIn(
+            NAME + "@0.2.0",
+            subprocess.check_output(
+                [str(self.cli), "plugins", "list"], env=self.env, text=True
+            ),
+        )
+        self.assertEqual(
+            (archive.st_ino, archive.st_mtime_ns),
+            (self.archive.stat().st_ino, self.archive.stat().st_mtime_ns),
+        )
+        self.assertEqual(
+            (target.st_ino, target.st_mtime_ns),
+            ((self.nodes / NAME).stat().st_ino, (self.nodes / NAME).stat().st_mtime_ns),
+        )
+        log = (self.root / "cli.log").read_text()
+        self.run_action("install")
+        self.assertEqual((self.root / "cli.log").read_text(), log)
+
+    def test_wildcard_registration_restored_after_failed_activation(self):
+        self.running.touch()
+        self.run_action("install")
+        manifest = self.home / "package.json"
+        obj = json.loads(manifest.read_text())
+        obj["peerDependencies"][NAME] = "*"
+        manifest.write_text(json.dumps(obj))
+        self.fail.touch()
+        self.run_action("install", False)
+        self.assertEqual(
+            json.loads(manifest.read_text())["peerDependencies"][NAME], "*"
+        )
+        self.assertIn(
+            NAME + "@*",
+            subprocess.check_output(
+                [str(self.cli), "plugins", "list"], env=self.env, text=True
+            ),
+        )
         self.assertTrue(self.running.exists())
 
     def test_manifest_only_failure_preserves_untouched_files(self):
@@ -413,8 +476,22 @@ if [ -f "$TEST_RUNNING" ]; then echo '[{"name":"unraid-api","pid":123,"pm2_env":
         (self.root / "pm2-sequence").write_text(
             "\n".join(map(online, (10, 20, 21))) + "\n"
         )
-        self.run_action("install", False)
+        result = self.run_action("install", False)
+        self.assertIn("PID stabilization failure", result.stderr)
         self.assertFalse((self.nodes / NAME).exists())
+        self.assertTrue(self.running.exists())
+
+    def test_activation_service_state_failure_is_reported(self):
+        self.running.touch()
+        online = json.dumps(
+            [{"name": "unraid-api", "pid": 10, "pm2_env": {"status": "online"}}]
+        )
+        (self.root / "pm2-sequence").write_text(
+            online + "\ninvalid secret\ninvalid secret\n"
+        )
+        result = self.run_action("install", False)
+        self.assertIn("service-state failure", result.stderr)
+        self.assertNotIn("invalid secret", result.stderr)
         self.assertTrue(self.running.exists())
 
     def test_pid_changes_reset_rollback_stabilization(self):

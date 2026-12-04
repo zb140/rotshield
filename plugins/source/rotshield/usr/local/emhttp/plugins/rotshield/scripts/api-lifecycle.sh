@@ -11,6 +11,7 @@ fi
 home="$root/usr/local/unraid-api"
 nodes="$home/node_modules"
 name=unraid-api-plugin-rotshield
+payload_version=0.2.0
 target="$nodes/$name"
 payload="$root/usr/local/emhttp/plugins/rotshield/api"
 config="$root/boot/config/plugins/dynamix.my.servers/configs/api.json"
@@ -61,7 +62,7 @@ fi
 jq -e 'type == "object" and ((.peerDependencies // {}) | type == "object") and ((.peerDependenciesMeta // {}) | type == "object")' "$home/package.json" >/dev/null
 jq -e 'type == "object" and ((.plugins // []) | type == "array" and all(.[]; type == "string"))' "$config" >/dev/null
 if [[ $mode == install ]]; then
-    jq -e --arg n "$name" '.name == $n and .version == "0.2.0" and .main == "dist/index.js" and .unraid.apiVersion == "1" and .unraid.adapter == "nestjs"' "$payload/package.json" >/dev/null || {
+    jq -e --arg n "$name" --arg v "$payload_version" '.name == $n and .version == $v and .main == "dist/index.js" and .unraid.apiVersion == "1" and .unraid.adapter == "nestjs"' "$payload/package.json" >/dev/null || {
         echo 'RotShield API: unsupported payload metadata' >&2
         exit 1
     }
@@ -197,7 +198,7 @@ config_need=false
 archive_need=false
 if [[ $mode == install ]]; then
     [[ -d $target ]] && diff -qr "$payload" "$target" >/dev/null || live_need=true
-    jq -e --arg n "$name" '.peerDependencies[$n] == "*" and .peerDependenciesMeta[$n].optional == true' "$home/package.json" >/dev/null || package_need=true
+    jq -e --arg n "$name" --arg v "$payload_version" '.peerDependencies[$n] == $v and .peerDependenciesMeta[$n].optional == true' "$home/package.json" >/dev/null || package_need=true
     jq -e --arg n "$name" '[.plugins[]? | select(. == $n or startswith($n + "@"))] == [$n]' "$config" >/dev/null || config_need=true
     if ! $archive_present; then archive_need=true; else
         expected_entries=$(printf '%s\n' "node_modules/$name" "node_modules/$name/dist" "node_modules/$name/dist/index.d.ts" "node_modules/$name/dist/index.js" "node_modules/$name/package.json" | LC_ALL=C sort)
@@ -253,7 +254,7 @@ if $archive_need; then
 fi
 if $package_need; then
     if [[ $mode == install ]]; then
-        jq --arg n "$name" '.peerDependencies = ((.peerDependencies // {}) + {($n): "*"}) | .peerDependenciesMeta = ((.peerDependenciesMeta // {}) + {($n): {"optional": true}})' "$home/package.json" >"$work/new-package"
+        jq --arg n "$name" --arg v "$payload_version" '.peerDependencies = ((.peerDependencies // {}) + {($n): $v}) | .peerDependenciesMeta = ((.peerDependenciesMeta // {}) + {($n): {"optional": true}})' "$home/package.json" >"$work/new-package"
     else jq --arg n "$name" 'del(.peerDependencies[$n], .peerDependenciesMeta[$n])' "$home/package.json" >"$work/new-package"; fi
     chown --reference="$home/package.json" "$work/new-package"
     chmod --reference="$home/package.json" "$work/new-package"
@@ -312,23 +313,34 @@ if $running; then
     ok=false
     stable=0
     previous=''
+    reason='PID stabilization failure'
     for ((i = 0; i < ${ROTSHIELD_API_ATTEMPTS:-20}; i++)); do
-        if status=$(service_state) && [[ $status == online:* ]] && list=$(timeout 5 "$cli" plugins list 2>/dev/null) &&
-            { { [[ $mode == install ]] && grep -Eq "(^|[^[:alnum:]_.@/-])${name}@0\\.2\\.0([^[:alnum:]_.@/-]|$)" <<<"$list"; } ||
-                { [[ $mode == remove ]] && ! grep -Eq "(^|[^[:alnum:]_.@/-])${name}(@[^[:space:]\"']+)?([^[:alnum:]_.@/-]|$)" <<<"$list"; }; }; then
+        if ! status=$(service_state) || [[ $status != online:* ]]; then
+            reason='service-state failure'
+        elif ! list=$(timeout 5 "$cli" plugins list 2>/dev/null); then
+            reason='plugin-list command failure'
+        elif ! { { [[ $mode == install ]] && grep -Eq "(^|[^[:alnum:]_.@/-])${name}@0\\.2\\.0([^[:alnum:]_.@/-]|$)" <<<"$list"; } ||
+            { [[ $mode == remove ]] && ! grep -Eq "(^|[^[:alnum:]_.@/-])${name}(@[^[:space:]\"']+)?([^[:alnum:]_.@/-]|$)" <<<"$list"; }; }; then
+            reason='registration/version mismatch'
+        else
+            reason='PID stabilization failure'
             if [[ $status == "$previous" ]]; then ((stable += 1)); else stable=1; fi
             previous=$status
             if ((stable >= 2)); then
                 ok=true
                 break
             fi
-        else
-            stable=0
-            previous=''
+            sleep "${ROTSHIELD_API_INTERVAL:-1}"
+            continue
         fi
+        stable=0
+        previous=''
         sleep "${ROTSHIELD_API_INTERVAL:-1}"
     done
-    if ! $ok; then exit 1; fi
+    if ! $ok; then
+        echo "RotShield API: activation verification failed: $reason" >&2
+        exit 1
+    fi
     candidate_started=false
     stopped=false
 elif $live_need || $package_need || $config_need; then
