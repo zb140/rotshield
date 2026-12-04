@@ -16,6 +16,7 @@ payload="$root/usr/local/emhttp/plugins/rotshield/api"
 config="$root/boot/config/plugins/dynamix.my.servers/configs/api.json"
 vendor="$root/usr/local/share/dynamix.unraid.net/config/vendor_archive.json"
 cli="$root/usr/local/bin/unraid-api"
+pm2="$nodes/.bin/pm2"
 [[ -f $home/package.json && -d $nodes && -x $cli ]] || exit 0
 [[ $mode != install || -f $payload/package.json ]] || exit 0
 for cmd in jq tar xz flock timeout; do command -v "$cmd" >/dev/null || {
@@ -135,19 +136,30 @@ atomic_copy() {
         return 1
     }
 }
-is_online() {
-    [[ $1 != *"not online"* ]] && grep -Eq '(^|[[:space:]|])online([[:space:]|]|$)' <<<"$1"
-}
-is_stopped() {
-    grep -Eq '(^|[[:space:]|])(stopped|offline)([[:space:]|]|$)' <<<"$1"
+service_state() {
+    local json
+    json=$(PM2_HOME="$root/var/log/.pm2" timeout 5 "$pm2" jlist 2>/dev/null) || return 1
+    jq -er '
+        if type != "array" or (all(.[]; type == "object" and (.name | type == "string")) | not) then error("invalid")
+        else [ .[] | select(.name == "unraid-api") ] |
+            if length == 0 then "stopped"
+            elif length != 1 then error("duplicate")
+            elif .[0].pm2_env.status == "stopped" then "stopped"
+            elif .[0].pm2_env.status == "online" and (.[0].pid | type == "number" and . > 0 and . == floor) then "online:\(.[0].pid)"
+            else error("unknown") end
+        end' <<<"$json" 2>/dev/null
 }
 wait_online() {
-    local status i stable=0
+    local state i stable=0 previous=''
     for ((i = 0; i < ${ROTSHIELD_API_ATTEMPTS:-20}; i++)); do
-        if status=$(timeout 5 "$cli" status 2>/dev/null) && is_online "$status" && ! is_stopped "$status"; then
-            ((stable += 1))
+        if state=$(service_state) && [[ $state == online:* ]]; then
+            if [[ $state == "$previous" ]]; then ((stable += 1)); else stable=1; fi
+            previous=$state
             ((stable < 2)) || return 0
-        else stable=0; fi
+        else
+            stable=0
+            previous=''
+        fi
         sleep "${ROTSHIELD_API_INTERVAL:-1}"
     done
     return 1
@@ -256,13 +268,13 @@ fi
 if $live_need && [[ $mode == install ]]; then cp -a "$payload" "$work/new-target"; fi
 running=false
 if $live_need || $package_need || $config_need; then
-    status=$(timeout 10 "$cli" status) || {
+    status=$(service_state) || {
         echo 'RotShield API: cannot determine service status' >&2
         exit 1
     }
-    if is_online "$status" && ! is_stopped "$status"; then
+    if [[ $status == online:* ]]; then
         running=true
-    elif is_stopped "$status" && ! is_online "$status"; then
+    elif [[ $status == stopped ]]; then
         :
     else
         echo 'RotShield API: unknown service status' >&2
@@ -299,17 +311,20 @@ if $running; then
     timeout 30 "$cli" start >/dev/null
     ok=false
     stable=0
+    previous=''
     for ((i = 0; i < ${ROTSHIELD_API_ATTEMPTS:-20}; i++)); do
-        if status=$(timeout 5 "$cli" status 2>/dev/null) && list=$(timeout 5 "$cli" plugins list 2>/dev/null) && is_online "$status" && ! is_stopped "$status" &&
+        if status=$(service_state) && [[ $status == online:* ]] && list=$(timeout 5 "$cli" plugins list 2>/dev/null) &&
             { { [[ $mode == install ]] && grep -Eq "(^|[^[:alnum:]_.@/-])${name}@0\\.2\\.0([^[:alnum:]_.@/-]|$)" <<<"$list"; } ||
                 { [[ $mode == remove ]] && ! grep -Eq "(^|[^[:alnum:]_.@/-])${name}(@[^[:space:]\"']+)?([^[:alnum:]_.@/-]|$)" <<<"$list"; }; }; then
-            ((stable += 1))
+            if [[ $status == "$previous" ]]; then ((stable += 1)); else stable=1; fi
+            previous=$status
             if ((stable >= 2)); then
                 ok=true
                 break
             fi
         else
             stable=0
+            previous=''
         fi
         sleep "${ROTSHIELD_API_INTERVAL:-1}"
     done
@@ -317,6 +332,6 @@ if $running; then
     candidate_started=false
     stopped=false
 elif $live_need || $package_need || $config_need; then
-    echo 'RotShield API: changes prepared; service was stopped, activation not verified' >&2
+    echo 'RotShield API: changes prepared; service was not running, activation not verified' >&2
 fi
 committed=true

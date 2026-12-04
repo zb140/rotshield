@@ -74,7 +74,7 @@ class LifecycleTest(unittest.TestCase):
         self.cli.write_text("""#!/bin/bash
 echo "$*" >> "$TEST_LOG"
 case "$1" in
-status) if [ -f "$TEST_RUNNING" ]; then echo online; else echo stopped; fi ;;
+
 plugins) [ "$2" = list ] || exit 2; echo other; [ ! -d "$TEST_NODES/unraid-api-plugin-rotshield" ] || echo "${TEST_PLUGIN_VERSION:-unraid-api-plugin-rotshield@0.2.0}" ;;
 stop) rm -f "$TEST_RUNNING" ;;
 start) touch "$TEST_RUNNING"; if [ -f "$TEST_FAIL" ]; then rm "$TEST_FAIL"; exit 1; fi ;;
@@ -82,12 +82,30 @@ start) touch "$TEST_RUNNING"; if [ -f "$TEST_FAIL" ]; then rm "$TEST_FAIL"; exit
 esac
 """)
         self.cli.chmod(0o755)
+        self.pm2 = self.nodes / ".bin/pm2"
+        self.pm2.parent.mkdir()
+        self.pm2.write_text("""#!/bin/bash
+[ "$PM2_HOME" = "$TEST_PM2_HOME" ] && [ "$1" = jlist ] || exit 2
+echo jlist >> "$TEST_PM2_LOG"
+if [ -f "$TEST_RESTARTED" ]; then echo invalid; exit 0; fi
+if [ -f "$TEST_PM2_SEQUENCE" ]; then
+    line=$(sed -n '1p' "$TEST_PM2_SEQUENCE")
+    sed -i '1d' "$TEST_PM2_SEQUENCE"
+    [ -z "$line" ] || { echo "$line"; exit 0; }
+fi
+if [ -f "$TEST_RUNNING" ]; then echo '[{"name":"unraid-api","pid":123,"pm2_env":{"status":"online"}}]'; else echo '[]'; fi
+""")
+        self.pm2.chmod(0o755)
         self.running = self.root / "running"
         self.fail = self.root / "fail"
         self.env = dict(
             os.environ,
             ROTSHIELD_API_TEST_ROOT=str(self.root),
             TEST_NODES=str(self.nodes),
+            TEST_PM2_HOME=str(self.root / "var/log/.pm2"),
+            TEST_PM2_LOG=str(self.root / "pm2.log"),
+            TEST_PM2_SEQUENCE=str(self.root / "pm2-sequence"),
+            TEST_RESTARTED=str(self.root / "restarted"),
             TEST_LOG=str(self.root / "cli.log"),
             ROTSHIELD_API_ATTEMPTS="2",
             ROTSHIELD_API_INTERVAL="0",
@@ -214,8 +232,8 @@ esac
         self.assertTrue(self.running.exists())
 
     def test_unknown_status_fails_closed(self):
-        self.cli.write_text(
-            self.cli.read_text().replace("else echo stopped;", "else echo unknown;")
+        (self.root / "pm2-sequence").write_text(
+            '[{"name":"unraid-api","pm2_env":{"status":"unknown"}}]\n'
         )
         self.run_action("install", False)
         self.assertFalse((self.nodes / NAME).exists())
@@ -278,7 +296,7 @@ esac
         log = (self.root / "cli.log").read_text().splitlines()
         actions = [line for line in log if line in ("start", "stop")]
         self.assertEqual(actions, ["stop", "start", "stop", "start"])
-        self.assertGreaterEqual(log[log.index("start") + 3 :].count("status"), 2)
+        self.assertGreaterEqual((self.root / "pm2.log").read_text().count("jlist"), 2)
         self.assertTrue(self.running.exists())
 
     def test_manifest_only_failure_preserves_untouched_files(self):
@@ -347,16 +365,70 @@ esac
         self.running.touch()
         self.fail.touch()
         self.cli.write_text(
-            self.cli.read_text()
-            .replace(
-                "status) if",
-                'status) if [ -f "$TEST_RESTARTED" ]; then echo unknown; exit 0; fi; if',
+            self.cli.read_text().replace(
+                "stop) rm -f", 'stop) touch "$TEST_RESTARTED"; rm -f'
             )
-            .replace("stop) rm -f", 'stop) touch "$TEST_RESTARTED"; rm -f')
         )
         self.env["TEST_RESTARTED"] = str(self.root / "restarted")
         result = self.run_action("install", False)
         self.assertIn("failed to verify restart of prior service", result.stderr)
+
+    def test_pm2_stopped_and_absent_prepare_without_start(self):
+        for state in (
+            "[]",
+            '[{"name":"other","pid":22,"pm2_env":{"status":"online"}}]',
+            '[{"name":"unraid-api","pid":0,"pm2_env":{"status":"stopped"}}]',
+        ):
+            with self.subTest(state=state):
+                # Force a runtime-affecting change each time.
+                (self.home / "package.json").write_text('{"peerDependencies":{}}')
+                (self.root / "pm2-sequence").write_text(state + "\n")
+                result = self.run_action("install")
+                self.assertIn("activation not verified", result.stderr)
+                self.assertFalse(self.running.exists())
+
+    def test_pm2_unknown_states_fail_closed_without_leaking_json(self):
+        states = (
+            "not json SECRET",
+            "{}",
+            '[{"name":"unraid-api","pid":0,"pm2_env":{"status":"online"}}]',
+            '[{"name":"unraid-api","pid":123,"pm2_env":{"status":"errored"}}]',
+            '[{"name":"unraid-api"},{"name":"unraid-api"}]',
+        )
+        for state in states:
+            with self.subTest(state=state):
+                (self.root / "pm2-sequence").write_text(state + "\n")
+                result = self.run_action("install", False)
+                self.assertNotIn("SECRET", result.stderr)
+                self.assertFalse((self.nodes / NAME).exists())
+        self.pm2.write_text("#!/bin/sh\necho SECRET >&2\nexit 1\n")
+        result = self.run_action("install", False)
+        self.assertNotIn("SECRET", result.stderr)
+
+    def test_pid_changes_reset_activation_stabilization(self):
+        self.running.touch()
+        online = lambda pid: json.dumps(
+            [{"name": "unraid-api", "pid": pid, "pm2_env": {"status": "online"}}]
+        )
+        (self.root / "pm2-sequence").write_text(
+            "\n".join(map(online, (10, 20, 21))) + "\n"
+        )
+        self.run_action("install", False)
+        self.assertFalse((self.nodes / NAME).exists())
+        self.assertTrue(self.running.exists())
+
+    def test_pid_changes_reset_rollback_stabilization(self):
+        self.running.touch()
+        self.fail.touch()
+        online = lambda pid: json.dumps(
+            [{"name": "unraid-api", "pid": pid, "pm2_env": {"status": "online"}}]
+        )
+        (self.root / "pm2-sequence").write_text(
+            "\n".join(map(online, (10, 20, 21))) + "\n"
+        )
+        result = self.run_action("install", False)
+        self.assertIn("failed to verify restart of prior service", result.stderr)
+        self.assertFalse((self.nodes / NAME).exists())
 
     def test_unsafe_archive_path_is_rejected(self):
         data = json.loads(self.vendor.read_text())
