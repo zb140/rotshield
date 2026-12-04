@@ -9,7 +9,9 @@ RC="/etc/rc.d/rc.${PLUGIN}"
 # 1. Remove the schedule before touching the package.
 "${RC}" stop 2>/dev/null
 rm -f "${CONFIG_DIR}/${PLUGIN}.cron" /etc/cron.d/${PLUGIN} /etc/cron.d/${PLUGIN}-monitor
-/usr/local/sbin/update_cron
+if [ -x /usr/local/sbin/update_cron ]; then
+    /usr/local/sbin/update_cron
+fi
 
 # 2. Remove the Slackware package(s). The bundle name is versioned
 #    (rotshield-<version>-x86_64-1.txz), so iterate the

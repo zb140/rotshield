@@ -13,27 +13,38 @@ install_cron() {
     # shellcheck disable=SC1090
     [ -f "${CONFIG_FILE}" ] && . "${CONFIG_FILE}"
     mkdir -p "${CONFIG_DIR}" || return 1
-    rm -f "${LEGACY_CRON_DIR}/${PLUGIN}" "${LEGACY_CRON_DIR}/${PLUGIN}-monitor"
     case "${SCHEDULE:-disabled}" in
     weekly) CRON='0 3 * * 0' ;;
     monthly) CRON='0 3 1 * *' ;;
     custom) CRON="${CRON:-}" ;;
     *) CRON='' ;;
     esac
-    {
+    if [ -x "${UPDATE_CRON}" ]; then
+        rm -f "${LEGACY_CRON_DIR}/${PLUGIN}" "${LEGACY_CRON_DIR}/${PLUGIN}-monitor"
+        {
+            if [ -n "${CRON}" ]; then
+                echo "${CRON} ROTSHIELD_SCHEDULED=1 ${PLUGIN_DIR}/scripts/scrub.sh run"
+            fi
+            echo "* * * * * ${PLUGIN_DIR}/scripts/notify-monitor.sh"
+        } >"${CRON_FILE}" || return 1
+        chmod 644 "${CRON_FILE}"
+        "${UPDATE_CRON}"
+    else
+        rm -f "${CRON_FILE}" "${LEGACY_CRON_DIR}/${PLUGIN}"
         if [ -n "${CRON}" ]; then
-            echo "${CRON} ROTSHIELD_SCHEDULED=1 ${PLUGIN_DIR}/scripts/scrub.sh run"
+            echo "${CRON} root ROTSHIELD_SCHEDULED=1 ${PLUGIN_DIR}/scripts/scrub.sh run" >"${LEGACY_CRON_DIR}/${PLUGIN}" || return 1
+            chmod 644 "${LEGACY_CRON_DIR}/${PLUGIN}"
         fi
-        # Manual runs need monitoring even when automatic scans are disabled.
-        echo "* * * * * ${PLUGIN_DIR}/scripts/notify-monitor.sh"
-    } >"${CRON_FILE}" || return 1
-    chmod 644 "${CRON_FILE}"
-    "${UPDATE_CRON}"
+        echo "* * * * * root ${PLUGIN_DIR}/scripts/notify-monitor.sh" >"${LEGACY_CRON_DIR}/${PLUGIN}-monitor" || return 1
+        chmod 644 "${LEGACY_CRON_DIR}/${PLUGIN}-monitor"
+    fi
 }
 
 remove_cron() {
     rm -f "${CRON_FILE}" "${LEGACY_CRON_DIR}/${PLUGIN}" "${LEGACY_CRON_DIR}/${PLUGIN}-monitor"
-    "${UPDATE_CRON}"
+    if [ -x "${UPDATE_CRON}" ]; then
+        "${UPDATE_CRON}"
+    fi
 }
 
 case "$1" in

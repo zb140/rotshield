@@ -1111,6 +1111,70 @@ class NotificationLifecycle(unittest.TestCase):
                 )
                 self.assertEqual(list(self.cron.iterdir()), [])
 
+    def test_system_cron_schedules_migration_and_stop(self):
+        self.env["ROTSHIELD_UPDATE_CRON"] = str(self.bin / "missing-update-cron")
+        (self.config / "rotshield.cron").write_text("stale native schedule\n")
+        for schedule, expression in (
+            ("weekly", "0 3 * * 0"),
+            ("monthly", "0 3 1 * *"),
+            ("custom", "17 4 * * 2"),
+            ("disabled", None),
+        ):
+            with self.subTest(schedule=schedule):
+                self.cfg.write_text(f"SCHEDULE='{schedule}'\nCRON='17 4 * * 2'\n")
+                for action in ("start", "restart"):
+                    self.command(["bash", str(self.root / "rc.rotshield"), action])
+                    self.assertFalse((self.config / "rotshield.cron").exists())
+                    scan = self.cron / "rotshield"
+                    self.assertEqual(scan.exists(), expression is not None)
+                    if expression:
+                        self.assertEqual(
+                            scan.read_text(),
+                            f"{expression} root ROTSHIELD_SCHEDULED=1 {self.plugin}/scripts/scrub.sh run\n",
+                        )
+                    self.assertEqual(
+                        (self.cron / "rotshield-monitor").read_text(),
+                        f"* * * * * root {self.plugin}/scripts/notify-monitor.sh\n",
+                    )
+        self.command(["bash", str(self.root / "rc.rotshield"), "stop"])
+        self.assertEqual(list(self.cron.iterdir()), [])
+        self.assertFalse((self.root / "effective-cron").exists())
+
+    def test_uninstall_clears_both_cron_modes(self):
+        uninstall = (PLUGIN / "scripts/uninstall.sh").read_text()
+        replacements = {
+            "/usr/local/emhttp/plugins/${PLUGIN}": str(self.plugin),
+            "/boot/config/plugins/${PLUGIN}": str(self.config),
+            "/etc/rc.d/rc.${PLUGIN}": str(self.root / "rc.rotshield"),
+            "/etc/cron.d/": str(self.cron) + "/",
+            "/usr/local/sbin/update_cron": str(self.bin / "update_cron"),
+            "/var/log/packages/": str(self.root / "packages") + "/",
+            "/var/lib/pkgtools/packages/": str(self.root / "pkgtools") + "/",
+            "/var/log/${PLUGIN}.log": str(self.root / "uninstall.log"),
+        }
+        for old, new in replacements.items():
+            uninstall = uninstall.replace(old, new)
+        script = self.root / "uninstall.sh"
+        script.write_text(uninstall)
+        (self.root / "rc.rotshield").chmod(0o755)
+        for native in (True, False):
+            with self.subTest(native=native):
+                self.config.mkdir(exist_ok=True)
+                self.plugin.mkdir(exist_ok=True)
+                self.env["ROTSHIELD_UPDATE_CRON"] = str(
+                    self.bin / ("update_cron" if native else "missing")
+                )
+                self.cfg.write_text("SCHEDULE='weekly'\n")
+                self.command(["bash", str(self.root / "rc.rotshield"), "start"])
+                if not native:
+                    (self.bin / "update_cron").chmod(0o644)
+                self.command(["bash", str(script)])
+                self.assertFalse((self.config / "rotshield.cron").exists())
+                self.assertEqual(list(self.cron.iterdir()), [])
+                if native:
+                    self.assertEqual((self.root / "effective-cron").read_text(), "")
+                (self.bin / "update_cron").chmod(0o755)
+
     def summary(self, log, payload):
         file = self.root / "summary.log"
         file.write_text(log)

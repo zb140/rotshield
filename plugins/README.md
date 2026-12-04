@@ -16,6 +16,8 @@ long-running service. The Settings page (Utilities → Rotshield)
 triggers `scripts/scrub.sh`, which runs `scrub-rs` against the configured device
 and writes a per-run log the page can show. An optional schedule is applied via
 a plugin `.cron` file managed by the `rc` script and Unraid's `update_cron`.
+When `update_cron` is unavailable, the `rc` script uses conventional system
+cron files in `/etc/cron.d` instead.
 
 ## Layout
 
