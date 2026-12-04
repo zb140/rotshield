@@ -8,24 +8,19 @@ running the core plugin does not require Node.js or npm.
 
 ## Build
 
-The build requires a local copy of `unraid-shared-4.25.3.tgz`,
-obtained from an Unraid API installation. This dependency is
-intentionally excluded from version control and is not redistributed
-by this project.
-
-Place the tarball alongside package.json, then run:
+The build uses an independently authored declaration for the small
+portion of `@unraid/shared` used by this extension. No local Unraid
+package is needed to build. Run:
 
     npm ci
     npm run build
     npm pack
 
-The project-local .npmrc enables legacy peer dependency resolution
-because the pinned Unraid shared package and NestJS GraphQL development
-dependencies have conflicting peer dependency requirements.
-
 The resulting extension package contains the compiled extension,
-not its development dependencies. Runtime dependencies are provided
-by the Unraid API host.
+not its development dependencies or ambient build declarations. Runtime
+dependencies, including `@unraid/shared`, are provided by the Unraid
+API host. The shared peer is marked optional to prevent npm from trying
+to install it during a standalone build; it remains required at runtime.
 
 ## Validation
 

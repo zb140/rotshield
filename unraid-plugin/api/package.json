@@ -20,12 +20,16 @@
     "@nestjs/graphql": "*",
     "@unraid/shared": "*"
   },
+  "peerDependenciesMeta": {
+    "@unraid/shared": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@nestjs/common": "11.1.26",
     "@nestjs/core": "11.1.26",
     "@nestjs/graphql": "13.4.2",
     "@types/node": "22.18.0",
-    "@unraid/shared": "file:unraid-shared-4.25.3.tgz",
     "graphql": "16.11.0",
     "typescript": "5.9.2"
   }
