@@ -103,7 +103,7 @@ cleanup() {
     rc=$?
     trap - EXIT
     if ! $committed && $candidate_started; then
-        if ! timeout 30 "$cli" stop >/dev/null 2>&1; then
+        if ! api_cli 30 stop >/dev/null 2>&1; then
             echo 'RotShield API: candidate stop failed; recovery files retained and rollback not attempted' >&2
             echo "RotShield API: recovery files retained at $work" >&2
             exit "$rc"
@@ -124,7 +124,7 @@ cleanup() {
         fi
     fi
     if ! $committed && $stopped; then
-        if ! timeout 30 "$cli" start >/dev/null 2>&1 || ! wait_online; then
+        if ! api_cli 30 start >/dev/null 2>&1 || ! wait_online; then
             echo 'RotShield API: failed to verify restart of prior service' >&2
         fi
     fi
@@ -140,8 +140,14 @@ atomic_copy() {
         return 1
     }
 }
+api_cli() {
+    local limit=$1
+    shift
+    PM2_HOME="$pm2_home" PM2_DISCRETE_MODE=true PATH="$root/usr/local/bin:$PATH" timeout "$limit" "$node" "$cli" "$@"
+}
 service_state() {
-    local json process args pid
+    local json process pid executable script
+    local -a args
     # Do not let the PM2 client create a daemon during cold boot. A missing
     # home is safe only when procfs shows no PM2 or API process either.
     if [[ ! -e $pm2_home && ! -L $pm2_home ]]; then
@@ -151,12 +157,20 @@ service_state() {
         }
         for process in "$proc"/[0-9]*; do
             [[ -d $process ]] || continue
-            if ! args=$(tr '\0' '\n' <"$process/cmdline" 2>/dev/null); then
+            args=()
+            if ! mapfile -d '' -t args <"$process/cmdline" 2>/dev/null; then
                 [[ ! -d $process ]] && continue
                 echo 'RotShield API: ambiguous PM2 state' >&2
                 return 1
             fi
-            if grep -Eiq '(^|/|[[:space:]])(PM2([[:space:]]|$|/)|pm2(/|$|[[:space:]])|unraid-api($|/|[[:space:]]))|/unraid-api/' <<<"$args"; then
+            executable=${args[0]:-}
+            script=${args[1]:-}
+            # PM2 titles carry their own home; do not confuse another daemon
+            # or a diagnostic command mentioning an API path with this API.
+            if [[ $executable == PM2*"God Daemon"*"(/var/log/.pm2)"* ]] ||
+                [[ ${executable##*/} == unraid-api ]] ||
+                { [[ ${executable##*/} == node || ${executable##*/} == nodejs ]] &&
+                    [[ $script == /usr/local/bin/unraid-api || $script == /usr/local/unraid-api/dist/*.js || $script == /usr/local/unraid-api/node_modules/pm2/bin/pm2 ]]; }; then
                 echo 'RotShield API: ambiguous PM2 state' >&2
                 return 1
             fi
@@ -170,9 +184,10 @@ service_state() {
         return 1
     fi
     pid=$(cat "$pm2_home/pm2.pid")
+    args=()
     if [[ ! $pid =~ ^[1-9][0-9]*$ ]] || ! kill -0 "$pid" 2>/dev/null ||
-        ! args=$(tr '\0' '\n' <"$proc/$pid/cmdline" 2>/dev/null) ||
-        [[ $args != *"PM2"*"God Daemon"*"/var/log/.pm2"* ]]; then
+        ! mapfile -d '' -t args <"$proc/$pid/cmdline" 2>/dev/null ||
+        [[ ${args[0]:-} != PM2*"God Daemon"*"(/var/log/.pm2)"* ]]; then
         echo 'RotShield API: ambiguous PM2 state' >&2
         return 1
     fi
@@ -330,7 +345,7 @@ $config_need && cp -p "$config" "$work/old-config"
 if $archive_need && $archive_existed; then cp -p "$archive" "$work/old-archive"; fi
 if $running; then
     stopped=true
-    timeout 30 "$cli" stop >/dev/null
+    api_cli 30 stop >/dev/null
 fi
 changed=true
 if $live_need; then
@@ -352,7 +367,7 @@ if $archive_need; then
 fi
 if $running; then
     candidate_started=true
-    timeout 30 "$cli" start >/dev/null
+    api_cli 30 start >/dev/null
     ok=false
     stable=0
     previous=''
@@ -360,7 +375,7 @@ if $running; then
     for ((i = 0; i < ${ROTSHIELD_API_ATTEMPTS:-20}; i++)); do
         if ! status=$(service_state) || [[ $status != online:* ]]; then
             reason='service-state failure'
-        elif ! list=$(timeout 5 "$cli" plugins list 2>/dev/null); then
+        elif ! list=$(api_cli 5 plugins list 2>/dev/null); then
             reason='plugin-list command failure'
         elif ! { { [[ $mode == install ]] && grep -Eq "(^|[^[:alnum:]_.@/-])${name}@0\\.2\\.0([^[:alnum:]_.@/-]|$)" <<<"$list"; } ||
             { [[ $mode == remove ]] && ! grep -Eq "(^|[^[:alnum:]_.@/-])${name}(@[^[:space:]\"']+)?([^[:alnum:]_.@/-]|$)" <<<"$list"; }; }; then

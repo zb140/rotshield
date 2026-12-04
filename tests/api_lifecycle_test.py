@@ -74,6 +74,7 @@ class LifecycleTest(unittest.TestCase):
         self.cli = self.bin / "unraid-api"
         self.cli.write_text("""#!/bin/bash
 echo "$*" >> "$TEST_LOG"
+[ "$PM2_HOME" = "$TEST_PM2_HOME" ] && [ "$PM2_DISCRETE_MODE" = true ] && [ "${PATH%%:*}" = "$TEST_NATIVE_BIN" ] || { [ "$1" = plugins ] && [ "$2" = list ] || exit 2; }
 case "$1" in
 
 plugins) [ "$2" = list ] || exit 2; jq -r --slurpfile manifest "$TEST_MANIFEST" '\''"Installed plugins:", (.plugins[] as $name | ($manifest[0].peerDependencies[$name] // $manifest[0].dependencies[$name] // empty) as $version | "☑️ \\($name)@\\($version)")'\'' "$TEST_CONFIG" ;;
@@ -120,6 +121,7 @@ if [ -f "$TEST_RUNNING" ]; then echo '[{"name":"unraid-api","pid":123,"pm2_env":
             os.environ,
             ROTSHIELD_API_TEST_ROOT=str(self.root),
             TEST_NODES=str(self.nodes),
+            TEST_NATIVE_BIN=str(self.bin),
             TEST_MANIFEST=str(self.home / "package.json"),
             TEST_CONFIG=str(self.config),
             TEST_PM2_HOME=str(self.root / "var/log/.pm2"),
@@ -195,6 +197,41 @@ if [ -f "$TEST_RUNNING" ]; then echo '[{"name":"unraid-api","pid":123,"pm2_env":
                     ],
                 )
 
+    def test_diagnostic_and_unrelated_pm2_processes_do_not_block_cold_boot(self):
+        shutil.rmtree(self.pm2_home)
+        shutil.rmtree(self.proc / str(os.getpid()))
+        for index, args in enumerate(
+            (
+                b"/usr/bin/grep\0/usr/local/unraid-api/dist/main.js\0",
+                b"/bin/bash\0-c\0cat /usr/local/unraid-api/dist/main.js\0",
+                b"PM2 v7.0.1: God Daemon (/home/other/.pm2)\0",
+                b"/usr/local/bin/node\0-e\0console.log('/usr/local/unraid-api/dist/main.js')\0",
+            ),
+            1,
+        ):
+            process = self.proc / str(index)
+            process.mkdir()
+            (process / "cmdline").write_bytes(args)
+        result = self.run_action("install")
+        self.assertIn("PM2 environment uninitialized", result.stderr)
+        self.assertFalse((self.root / "node.log").exists())
+
+    def test_api_startup_processes_block_cold_boot(self):
+        shutil.rmtree(self.pm2_home)
+        shutil.rmtree(self.proc / str(os.getpid()))
+        process = self.proc / "123"
+        process.mkdir()
+        for args in (
+            b"/usr/local/bin/node\0/usr/local/bin/unraid-api\0start\0",
+            b"/usr/local/bin/node\0/usr/local/unraid-api/node_modules/pm2/bin/pm2\0jlist\0",
+            b"/usr/local/bin/unraid-api\0start\0",
+        ):
+            with self.subTest(args=args):
+                (process / "cmdline").write_bytes(args)
+                self.assertIn(
+                    "ambiguous PM2 state", self.run_action("install", False).stderr
+                )
+
     def test_partial_pm2_environment_fails_closed(self):
         (self.pm2_home / "rpc.sock").unlink()
         result = self.run_action("install", False)
@@ -210,7 +247,10 @@ if [ -f "$TEST_RUNNING" ]; then echo '[{"name":"unraid-api","pid":123,"pm2_env":
     def test_native_node_runs_pm2(self):
         self.running.touch()
         self.run_action("install")
-        self.assertIn(str(self.pm2) + " jlist", (self.root / "node.log").read_text())
+        log = (self.root / "node.log").read_text()
+        self.assertIn(str(self.pm2) + " jlist", log)
+        for command in ("stop", "start", "plugins list"):
+            self.assertIn(str(self.cli) + " " + command, log)
 
     def test_install_restore_idempotence_remove(self):
         self.running.touch()
@@ -389,6 +429,11 @@ if [ -f "$TEST_RUNNING" ]; then echo '[{"name":"unraid-api","pid":123,"pm2_env":
         log = (self.root / "cli.log").read_text().splitlines()
         actions = [line for line in log if line in ("start", "stop")]
         self.assertEqual(actions, ["stop", "start", "stop", "start"])
+        node_log = (self.root / "node.log").read_text().splitlines()
+        self.assertEqual(
+            [line for line in node_log if line.startswith(str(self.cli))],
+            [str(self.cli) + " " + action for action in actions],
+        )
         self.assertGreaterEqual((self.root / "pm2.log").read_text().count("jlist"), 2)
         self.assertTrue(self.running.exists())
 
