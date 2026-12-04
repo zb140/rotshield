@@ -1,0 +1,322 @@
+#!/bin/bash
+# Reconcile the optional API extension without touching other vendor packages.
+set -Eeuo pipefail
+mode=${1:?expected install or remove}
+[[ $mode == install || $mode == remove ]] || exit 2
+root=${ROTSHIELD_API_TEST_ROOT:-}
+if [[ -n $root ]]; then
+    [[ $root == /* && $root != / && -d $root ]] || exit 2
+    root=${root%/}
+fi
+home="$root/usr/local/unraid-api"
+nodes="$home/node_modules"
+name=unraid-api-plugin-rotshield
+target="$nodes/$name"
+payload="$root/usr/local/emhttp/plugins/rotshield/api"
+config="$root/boot/config/plugins/dynamix.my.servers/configs/api.json"
+vendor="$root/usr/local/share/dynamix.unraid.net/config/vendor_archive.json"
+cli="$root/usr/local/bin/unraid-api"
+[[ -f $home/package.json && -d $nodes && -x $cli ]] || exit 0
+[[ $mode != install || -f $payload/package.json ]] || exit 0
+for cmd in jq tar xz flock timeout; do command -v "$cmd" >/dev/null || {
+    echo "RotShield API: missing $cmd" >&2
+    exit 1
+}; done
+exec 9>"$home/.rotshield-api.lock"
+flock -x 9
+[[ -f $vendor && -f $config ]] || {
+    echo 'RotShield API: missing configuration' >&2
+    exit 1
+}
+archive_path=$(jq -er '.vendor_store_path | strings | select(startswith("/") and length > 1)' "$vendor") || exit 1
+case "$archive_path" in *'/../'* | *'/./'* | *'//'*)
+    echo 'RotShield API: unsafe archive path' >&2
+    exit 1
+    ;;
+esac
+archive="$root$archive_path"
+[[ $(realpath -m -- "$archive") == "$root/"* ]] || {
+    echo 'RotShield API: unsafe archive path' >&2
+    exit 1
+}
+[[ ! -e $archive || -f $archive ]] || {
+    echo 'RotShield API: archive is not a regular file' >&2
+    exit 1
+}
+[[ -d ${archive%/*} ]] || {
+    echo 'RotShield API: archive directory missing' >&2
+    exit 1
+}
+[[ ! -L $home/package.json && ! -L $config && ! -L $archive && ! -L $target ]] || {
+    echo 'RotShield API: refusing symlinked state' >&2
+    exit 1
+}
+if [[ $mode == install ]]; then
+    jq -e '.api_version == "4.37.5"' "$vendor" >/dev/null || {
+        echo 'RotShield API: unsupported API version' >&2
+        exit 1
+    }
+fi
+jq -e 'type == "object" and ((.peerDependencies // {}) | type == "object") and ((.peerDependenciesMeta // {}) | type == "object")' "$home/package.json" >/dev/null
+jq -e 'type == "object" and ((.plugins // []) | type == "array" and all(.[]; type == "string"))' "$config" >/dev/null
+if [[ $mode == install ]]; then
+    jq -e --arg n "$name" '.name == $n and .version == "0.2.0" and .main == "dist/index.js" and .unraid.apiVersion == "1" and .unraid.adapter == "nestjs"' "$payload/package.json" >/dev/null || {
+        echo 'RotShield API: unsupported payload metadata' >&2
+        exit 1
+    }
+    [[ -f $payload/dist/index.js && -f $payload/dist/index.d.ts ]] || exit 1
+    [[ $(find "$payload" -mindepth 1 -printf '%P\n' | LC_ALL=C sort) == $'dist\ndist/index.d.ts\ndist/index.js\npackage.json' ]] || {
+        echo 'RotShield API: unexpected payload files' >&2
+        exit 1
+    }
+    [[ ! -L $payload/package.json && ! -L $payload/dist && ! -L $payload/dist/index.js && ! -L $payload/dist/index.d.ts ]] || exit 1
+    for dep in @nestjs/common @nestjs/graphql @unraid/shared; do
+        [[ -f $nodes/$dep/package.json ]] || {
+            echo "RotShield API: missing host dependency $dep" >&2
+            exit 1
+        }
+    done
+fi
+if [[ -e $target ]]; then
+    [[ -d $target && -f $target/package.json ]] && jq -e --arg n "$name" '.name == $n' "$target/package.json" >/dev/null || {
+        echo 'RotShield API: refusing unowned live payload' >&2
+        exit 1
+    }
+fi
+work=$(mktemp -d "$home/.rotshield-api.XXXXXXXX")
+committed=false
+changed=false
+stopped=false
+candidate_started=false
+live_changed=false
+package_changed=false
+config_changed=false
+archive_changed=false
+archive_existed=false
+[[ ! -f $archive ]] || archive_existed=true
+cleanup() {
+    rc=$?
+    trap - EXIT
+    if ! $committed && $candidate_started; then
+        if ! timeout 30 "$cli" stop >/dev/null 2>&1; then
+            echo 'RotShield API: candidate stop failed; recovery files retained and rollback not attempted' >&2
+            echo "RotShield API: recovery files retained at $work" >&2
+            exit "$rc"
+        fi
+    fi
+    if ! $committed && $changed; then
+        echo 'RotShield API: rolling back failed operation' >&2
+        if $live_changed; then
+            rm -rf "$target"
+            if [[ -e $work/old-target ]]; then mv -T "$work/old-target" "$target" || echo "RotShield API: restore $work/old-target manually" >&2; fi
+        fi
+        if $package_changed; then atomic_copy "$work/old-package" "$home/package.json" || echo "RotShield API: restore $work/old-package manually" >&2; fi
+        if $config_changed; then atomic_copy "$work/old-config" "$config" || echo "RotShield API: restore $work/old-config manually" >&2; fi
+        if $archive_changed; then
+            if $archive_existed; then
+                atomic_copy "$work/old-archive" "$archive" || echo "RotShield API: restore $work/old-archive manually" >&2
+            else rm -f "$archive"; fi
+        fi
+    fi
+    if ! $committed && $stopped; then
+        if ! timeout 30 "$cli" start >/dev/null 2>&1 || ! wait_online; then
+            echo 'RotShield API: failed to verify restart of prior service' >&2
+        fi
+    fi
+    if $committed || ! $changed; then rm -rf "$work"; else echo "RotShield API: recovery files retained at $work" >&2; fi
+    exit "$rc"
+}
+trap cleanup EXIT
+atomic_copy() {
+    local tmp
+    tmp=$(mktemp "${2}.rotshield.XXXXXXXX")
+    cp -p "$1" "$tmp" && mv -fT "$tmp" "$2" || {
+        rm -f "$tmp"
+        return 1
+    }
+}
+is_online() {
+    [[ $1 != *"not online"* ]] && grep -Eq '(^|[[:space:]|])online([[:space:]|]|$)' <<<"$1"
+}
+is_stopped() {
+    grep -Eq '(^|[[:space:]|])(stopped|offline)([[:space:]|]|$)' <<<"$1"
+}
+wait_online() {
+    local status i stable=0
+    for ((i = 0; i < ${ROTSHIELD_API_ATTEMPTS:-20}; i++)); do
+        if status=$(timeout 5 "$cli" status 2>/dev/null) && is_online "$status" && ! is_stopped "$status"; then
+            ((stable += 1))
+            ((stable < 2)) || return 0
+        else stable=0; fi
+        sleep "${ROTSHIELD_API_INTERVAL:-1}"
+    done
+    return 1
+}
+validate_tar() {
+    local file=$1 list=$2
+    tar --ignore-zeros -tf "$file" >"$list" || return 1
+    # Only a node_modules tree is a valid vendor archive, with no traversal.
+    awk 'BEGIN { root=0 } { p=$0; sub(/^\.\//, "", p); if (p == "node_modules" || p == "node_modules/") root=1; if (p !~ /^node_modules(\/|$)/ || p ~ /(^|\/)\.\.(\/|$)/ || p ~ /(^|\/)\.(\/|$)/ || p ~ /\/\//) exit 1 } END { if (!root) exit 1 }' "$list"
+}
+# Never extract untrusted archive paths; preserve unrelated tar records.
+if $archive_existed; then
+    xz -dc -- "$archive" >"$work/vendor.tar"
+else
+    tar -cf "$work/vendor.tar" -C "$home" --exclude="node_modules/$name" --exclude="node_modules/$name/*" node_modules
+fi
+validate_tar "$work/vendor.tar" "$work/list" || {
+    echo 'RotShield API: invalid vendor archive' >&2
+    exit 1
+}
+if grep -Eq "^([.]/)?node_modules/$name(/|$)" "$work/list"; then
+    tar -xOf "$work/vendor.tar" "node_modules/$name/package.json" >"$work/archive-package" || {
+        echo 'RotShield API: unowned archive entry' >&2
+        exit 1
+    }
+    jq -e --arg n "$name" '.name == $n' "$work/archive-package" >/dev/null || {
+        echo 'RotShield API: unowned archive payload' >&2
+        exit 1
+    }
+    archive_present=true
+else archive_present=false; fi
+live_need=false
+package_need=false
+config_need=false
+archive_need=false
+if [[ $mode == install ]]; then
+    [[ -d $target ]] && diff -qr "$payload" "$target" >/dev/null || live_need=true
+    jq -e --arg n "$name" '.peerDependencies[$n] == "*" and .peerDependenciesMeta[$n].optional == true' "$home/package.json" >/dev/null || package_need=true
+    jq -e --arg n "$name" '[.plugins[]? | select(. == $n or startswith($n + "@"))] == [$n]' "$config" >/dev/null || config_need=true
+    if ! $archive_present; then archive_need=true; else
+        expected_entries=$(printf '%s\n' "node_modules/$name" "node_modules/$name/dist" "node_modules/$name/dist/index.d.ts" "node_modules/$name/dist/index.js" "node_modules/$name/package.json" | LC_ALL=C sort)
+        actual_entries=$(awk -v prefix="node_modules/$name" '{ sub(/^\.\//, ""); sub(/\/$/, ""); if ($0 == prefix || index($0, prefix "/") == 1) print }' "$work/list" | LC_ALL=C sort)
+        [[ $actual_entries == "$expected_entries" ]] || archive_need=true
+        for file in package.json dist/index.js dist/index.d.ts; do
+            tar -xOf "$work/vendor.tar" "node_modules/$name/$file" 2>/dev/null | cmp -s - "$payload/$file" || archive_need=true
+        done
+    fi
+else
+    [[ ! -e $target ]] || live_need=true
+    jq -e --arg n "$name" '((.peerDependencies // {}) | has($n) | not) and ((.peerDependenciesMeta // {}) | has($n) | not)' "$home/package.json" >/dev/null 2>&1 || package_need=true
+    jq -e --arg n "$name" '[.plugins[]? | select(. == $n or startswith($n + "@"))] | length == 0' "$config" >/dev/null || config_need=true
+    $archive_present && archive_need=true
+fi
+if ! $live_need && ! $package_need && ! $config_need && ! $archive_need; then
+    committed=true
+    exit 0
+fi
+if $archive_need; then
+    if $archive_present; then tar --delete -f "$work/vendor.tar" "node_modules/$name"; fi
+    if [[ $mode == install ]]; then
+        mkdir -p "$work/add/node_modules"
+        cp -a "$payload" "$work/add/node_modules/$name"
+        tar -rf "$work/vendor.tar" -C "$work/add" "node_modules/$name"
+    fi
+    xz -c "$work/vendor.tar" >"$work/new-archive"
+    xz -dc -- "$work/new-archive" >"$work/check.tar"
+    validate_tar "$work/check.tar" "$work/check-list" || {
+        echo 'RotShield API: invalid candidate archive' >&2
+        exit 1
+    }
+    if [[ $mode == install ]]; then
+        actual_entries=$(awk -v prefix="node_modules/$name" '{ sub(/^\.\//, ""); sub(/\/$/, ""); if ($0 == prefix || index($0, prefix "/") == 1) print }' "$work/check-list" | LC_ALL=C sort)
+        expected_entries=$(printf '%s\n' "node_modules/$name" "node_modules/$name/dist" "node_modules/$name/dist/index.d.ts" "node_modules/$name/dist/index.js" "node_modules/$name/package.json" | LC_ALL=C sort)
+        [[ $actual_entries == "$expected_entries" ]] || {
+            echo 'RotShield API: unexpected candidate entries' >&2
+            exit 1
+        }
+        for file in package.json dist/index.js dist/index.d.ts; do
+            tar -xOf "$work/check.tar" "node_modules/$name/$file" | cmp -s - "$payload/$file" || {
+                echo 'RotShield API: candidate payload mismatch' >&2
+                exit 1
+            }
+        done
+    elif grep -Eq "^([.]/)?node_modules/$name(/|$)" "$work/check-list"; then
+        echo 'RotShield API: candidate still contains extension' >&2
+        exit 1
+    fi
+    if $archive_existed; then reference=$archive; else reference=$config; fi
+    chown --reference="$reference" "$work/new-archive"
+    chmod --reference="$reference" "$work/new-archive"
+fi
+if $package_need; then
+    if [[ $mode == install ]]; then
+        jq --arg n "$name" '.peerDependencies = ((.peerDependencies // {}) + {($n): "*"}) | .peerDependenciesMeta = ((.peerDependenciesMeta // {}) + {($n): {"optional": true}})' "$home/package.json" >"$work/new-package"
+    else jq --arg n "$name" 'del(.peerDependencies[$n], .peerDependenciesMeta[$n])' "$home/package.json" >"$work/new-package"; fi
+    chown --reference="$home/package.json" "$work/new-package"
+    chmod --reference="$home/package.json" "$work/new-package"
+fi
+if $config_need; then
+    if [[ $mode == install ]]; then
+        jq --arg n "$name" '.plugins = (((.plugins // []) | map(select(. != $n and (startswith($n + "@") | not)))) + [$n])' "$config" >"$work/new-config"
+    else jq --arg n "$name" 'if .plugins then .plugins |= map(select(. != $n and (startswith($n + "@") | not))) else . end' "$config" >"$work/new-config"; fi
+    chown --reference="$config" "$work/new-config"
+    chmod --reference="$config" "$work/new-config"
+fi
+if $live_need && [[ $mode == install ]]; then cp -a "$payload" "$work/new-target"; fi
+running=false
+if $live_need || $package_need || $config_need; then
+    status=$(timeout 10 "$cli" status) || {
+        echo 'RotShield API: cannot determine service status' >&2
+        exit 1
+    }
+    if is_online "$status" && ! is_stopped "$status"; then
+        running=true
+    elif is_stopped "$status" && ! is_online "$status"; then
+        :
+    else
+        echo 'RotShield API: unknown service status' >&2
+        exit 1
+    fi
+fi
+$package_need && cp -p "$home/package.json" "$work/old-package"
+$config_need && cp -p "$config" "$work/old-config"
+if $archive_need && $archive_existed; then cp -p "$archive" "$work/old-archive"; fi
+if $running; then
+    stopped=true
+    timeout 30 "$cli" stop >/dev/null
+fi
+changed=true
+if $live_need; then
+    if [[ -e $target ]]; then mv -T "$target" "$work/old-target"; fi
+    live_changed=true
+    if [[ $mode == install ]]; then mv -T "$work/new-target" "$target"; fi
+fi
+if $package_need; then
+    atomic_copy "$work/new-package" "$home/package.json"
+    package_changed=true
+fi
+if $config_need; then
+    atomic_copy "$work/new-config" "$config"
+    config_changed=true
+fi
+if $archive_need; then
+    atomic_copy "$work/new-archive" "$archive"
+    archive_changed=true
+fi
+if $running; then
+    candidate_started=true
+    timeout 30 "$cli" start >/dev/null
+    ok=false
+    stable=0
+    for ((i = 0; i < ${ROTSHIELD_API_ATTEMPTS:-20}; i++)); do
+        if status=$(timeout 5 "$cli" status 2>/dev/null) && list=$(timeout 5 "$cli" plugins list 2>/dev/null) && is_online "$status" && ! is_stopped "$status" &&
+            { { [[ $mode == install ]] && grep -Eq "(^|[^[:alnum:]_.@/-])${name}@0\\.2\\.0([^[:alnum:]_.@/-]|$)" <<<"$list"; } ||
+                { [[ $mode == remove ]] && ! grep -Eq "(^|[^[:alnum:]_.@/-])${name}(@[^[:space:]\"']+)?([^[:alnum:]_.@/-]|$)" <<<"$list"; }; }; then
+            ((stable += 1))
+            if ((stable >= 2)); then
+                ok=true
+                break
+            fi
+        else
+            stable=0
+        fi
+        sleep "${ROTSHIELD_API_INTERVAL:-1}"
+    done
+    if ! $ok; then exit 1; fi
+    candidate_started=false
+    stopped=false
+elif $live_need || $package_need || $config_need; then
+    echo 'RotShield API: changes prepared; service was stopped, activation not verified' >&2
+fi
+committed=true

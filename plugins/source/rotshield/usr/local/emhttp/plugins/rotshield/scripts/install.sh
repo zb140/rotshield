@@ -61,6 +61,11 @@ case "${VERSION}" in
     ;;
 esac
 
+# The API extension is optional and must not prevent the core plugin installing.
+if [ -f "${PLUGIN_DIR}/scripts/api-lifecycle.sh" ]; then
+    bash "${PLUGIN_DIR}/scripts/api-lifecycle.sh" install || echo "Warning: RotShield API activation failed" >&2
+fi
+
 # Apply schedule / hooks.
 "${RC}" restart
 
