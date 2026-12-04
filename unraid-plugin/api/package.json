@@ -1,0 +1,32 @@
+{
+  "name": "unraid-api-plugin-rotshield",
+  "version": "0.2.0",
+  "description": "RotShield extension for the Unraid GraphQL API",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "dist/index.js",
+  "files": [
+    "dist"
+  ],
+  "unraid": {
+    "apiVersion": "1",
+    "adapter": "nestjs"
+  },
+  "scripts": {
+    "build": "tsc"
+  },
+  "peerDependencies": {
+    "@nestjs/common": "*",
+    "@nestjs/graphql": "*",
+    "@unraid/shared": "*"
+  },
+  "devDependencies": {
+    "@nestjs/common": "11.1.26",
+    "@nestjs/core": "11.1.26",
+    "@nestjs/graphql": "13.4.2",
+    "@types/node": "22.18.0",
+    "@unraid/shared": "file:unraid-shared-4.25.3.tgz",
+    "graphql": "16.11.0",
+    "typescript": "5.9.2"
+  }
+}
