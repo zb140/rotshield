@@ -1,0 +1,6 @@
+#!/bin/bash
+# A fresh plugin is registered only after its install script has run.
+if [ "$1" = plugin ] && { [ "$2" = install ] || [ "$2" = update ]; } &&
+   [ "$3" = rotshield.plg ] && [ -z "$4" ]; then
+    /usr/local/sbin/update_cron
+fi

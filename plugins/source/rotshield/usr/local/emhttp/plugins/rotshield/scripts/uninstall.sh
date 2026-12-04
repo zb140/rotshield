@@ -6,15 +6,16 @@ PLUGIN_DIR="/usr/local/emhttp/plugins/${PLUGIN}"
 CONFIG_DIR="/boot/config/plugins/${PLUGIN}"
 RC="/etc/rc.d/rc.${PLUGIN}"
 
-# 1. Stop the schedule (clears the cron.d entry) before touching anything.
+# 1. Remove the schedule before touching the package.
 "${RC}" stop 2>/dev/null
-rm -f /etc/cron.d/${PLUGIN} 2>/dev/null
+rm -f "${CONFIG_DIR}/${PLUGIN}.cron" /etc/cron.d/${PLUGIN} /etc/cron.d/${PLUGIN}-monitor
+/usr/local/sbin/update_cron
 
 # 2. Remove the Slackware package(s). The bundle name is versioned
 #    (rotshield-<version>-x86_64-1.txz), so iterate the
 #    package DB and remove every installed version of the plugin package.
 for pkg in /var/log/packages/${PLUGIN}-*; do
-  [ -f "$pkg" ] && removepkg "$(basename "$pkg")" &>/dev/null
+    [ -f "$pkg" ] && removepkg "$(basename "$pkg")" &>/dev/null
 done
 
 # 3. Belt-and-suspenders: drop any leftover package DB entries (covers both

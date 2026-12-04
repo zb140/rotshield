@@ -1,70 +1,43 @@
 #!/bin/bash
-# /etc/rc.d/rc.rotshield
-#
-# This plugin is an on-demand tool (not a long-running daemon), so this
-# rc script only manages the optional schedule: it installs/removes a
-# cron.d entry based on SCHEDULE in the config file. `start` applies the
-# schedule, `stop` clears it, `restart` re-applies.
+# /etc/rc.d/rc.rotshield — manage the plugin schedule.
 
 PLUGIN="rotshield"
 PLUGIN_DIR="${ROTSHIELD_PLUGIN_DIR:-${PLUGIN_DIR:-/usr/local/emhttp/plugins/${PLUGIN}}}"
 CONFIG_DIR="${ROTSHIELD_CONFIG_DIR:-/boot/config/plugins/${PLUGIN}}"
 CONFIG_FILE="${CONFIG_DIR}/config.cfg"
-CRON_FILE="${ROTSHIELD_CRON_DIR:-/etc/cron.d}/${PLUGIN}"
-MONITOR_CRON_FILE="${ROTSHIELD_CRON_DIR:-/etc/cron.d}/${PLUGIN}-monitor"
+CRON_FILE="${CONFIG_DIR}/${PLUGIN}.cron"
+LEGACY_CRON_DIR="${ROTSHIELD_CRON_DIR:-/etc/cron.d}"
+UPDATE_CRON="${ROTSHIELD_UPDATE_CRON:-/usr/local/sbin/update_cron}"
 
 install_cron() {
-    # Config is sourced dynamically (key=value, both bash and PHP INI parsable).
     # shellcheck disable=SC1090
     [ -f "${CONFIG_FILE}" ] && . "${CONFIG_FILE}"
-    rm -f "${CRON_FILE}"
+    mkdir -p "${CONFIG_DIR}" || return 1
+    rm -f "${LEGACY_CRON_DIR}/${PLUGIN}" "${LEGACY_CRON_DIR}/${PLUGIN}-monitor"
     case "${SCHEDULE:-disabled}" in
-    weekly)
-        # scrub.sh appends the full run log to /var/log/$PLUGIN.log itself, so
-        # the cron entry just invokes the run, no redirection.
-        echo "0 3 * * 0 root ROTSHIELD_SCHEDULED=1 ${PLUGIN_DIR}/scripts/scrub.sh run" >"${CRON_FILE}"
-        ;;
-    monthly)
-        # A scrub can take days, so monthly is a sane preset for large arrays.
-        # Runs at 03:00 on the 1st of each month.
-        echo "0 3 1 * * root ROTSHIELD_SCHEDULED=1 ${PLUGIN_DIR}/scripts/scrub.sh run" >"${CRON_FILE}"
-        ;;
-    custom)
-        # CRON holds a validated 5-field time spec from the Settings page.
-        if [ -n "${CRON:-}" ]; then
-            echo "${CRON} root ROTSHIELD_SCHEDULED=1 ${PLUGIN_DIR}/scripts/scrub.sh run" >"${CRON_FILE}"
-        fi
-        ;;
-    *)
-        # disabled — no cron entry
-        ;;
+    weekly) CRON='0 3 * * 0' ;;
+    monthly) CRON='0 3 1 * *' ;;
+    custom) CRON="${CRON:-}" ;;
+    *) CRON='' ;;
     esac
-    chmod 644 "${CRON_FILE}" 2>/dev/null || :
-    # Monitor manual runs too, even when the automatic schedule is disabled.
-    echo "* * * * * root ${PLUGIN_DIR}/scripts/notify-monitor.sh" >"${MONITOR_CRON_FILE}"
-    chmod 644 "${MONITOR_CRON_FILE}"
+    {
+        if [ -n "${CRON}" ]; then
+            echo "${CRON} ROTSHIELD_SCHEDULED=1 ${PLUGIN_DIR}/scripts/scrub.sh run"
+        fi
+        # Manual runs need monitoring even when automatic scans are disabled.
+        echo "* * * * * ${PLUGIN_DIR}/scripts/notify-monitor.sh"
+    } >"${CRON_FILE}" || return 1
+    chmod 644 "${CRON_FILE}"
+    "${UPDATE_CRON}"
 }
 
 remove_cron() {
-    rm -f "${CRON_FILE}" "${MONITOR_CRON_FILE}"
-}
-
-start() {
-    install_cron
-}
-
-stop() {
-    remove_cron
-}
-
-restart() {
-    stop
-    start
+    rm -f "${CRON_FILE}" "${LEGACY_CRON_DIR}/${PLUGIN}" "${LEGACY_CRON_DIR}/${PLUGIN}-monitor"
+    "${UPDATE_CRON}"
 }
 
 case "$1" in
-start) start ;;
-stop) stop ;;
-restart) restart ;;
+start | restart) install_cron ;;
+stop) remove_cron ;;
 *) echo "usage $0 start|stop|restart" ;;
 esac

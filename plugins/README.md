@@ -15,7 +15,7 @@ Unlike a typical daemon plugin, this is an **on-demand tool**: there is no
 long-running service. The Settings page (Utilities → Rotshield)
 triggers `scripts/scrub.sh`, which runs `scrub-rs` against the configured device
 and writes a per-run log the page can show. An optional schedule is applied via
-a `cron.d` entry managed by the `rc` script.
+a plugin `.cron` file managed by the `rc` script and Unraid's `update_cron`.
 
 ## Layout
 
@@ -27,7 +27,7 @@ plugins/
 ├── source/rotshield/                   # files packaged into the .txz bundle
 │   ├── pkg_build.sh                    # tars the tree -> archive/*.txz
 │   ├── install/slack-desc
-│   ├── etc/rc.d/rc.rotshield           # schedule manager (cron.d)
+│   ├── etc/rc.d/rc.rotshield           # schedule manager
 │   └── usr/local/emhttp/plugins/rotshield/
 │       ├── rotshield.page              # menu entry + Settings UI
 │       ├── images/rotshield.png        # panel / plugin-list icon

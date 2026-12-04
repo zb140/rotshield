@@ -61,6 +61,7 @@ cd "$DIR" || {
 runtime="usr/local/emhttp/plugins/rotshield"
 files=(
     etc/rc.d/rc.rotshield
+    usr/local/emhttp/plugins/dynamix.plugin.manager/post-hooks/rotshield-cron
     install/slack-desc
     "$runtime/bin/scrub-rs"
     "$runtime/build-info.json"

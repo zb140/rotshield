@@ -227,11 +227,16 @@ class NotificationLifecycle(unittest.TestCase):
             ROTSHIELD_LOG=str(self.root / "plugin.log"),
             ROTSHIELD_NOTIFY_CMD=str(self.bin / "notify"),
             ROTSHIELD_CRON_DIR=str(self.cron),
+            ROTSHIELD_UPDATE_CRON=str(self.bin / "update_cron"),
             PROC_NMDSTAT=str(self.root / "nmdstat"),
             PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
             TZ="UTC",
             LC_ALL="C",
         )
+        (self.bin / "update_cron").write_text(
+            '#!/bin/sh\ncat "$ROTSHIELD_CONFIG_DIR/rotshield.cron" 2>/dev/null > "$MOCK_ROOT/effective-cron"\nexit 0\n'
+        )
+        (self.bin / "update_cron").chmod(0o755)
         for path, kind in (
             (self.bin / "date", "date"),
             (self.bin / "notify", "notify"),
@@ -801,7 +806,9 @@ class NotificationLifecycle(unittest.TestCase):
         self.repair_terminal(1)
 
     def test_repair_runtime_error_with_confirmed_cleanup_does_not_retain_lock(self):
-        self.repair_terminal(1, missing_complete=True, records="repair_cleanup=complete" + chr(10))
+        self.repair_terminal(
+            1, missing_complete=True, records="repair_cleanup=complete" + chr(10)
+        )
         self.assertFalse((self.config / "runs/.lock").exists())
 
     def test_live_thaw_failure_alert_is_immediate_and_deduplicated(self):
@@ -1059,21 +1066,50 @@ class NotificationLifecycle(unittest.TestCase):
     def test_custom_cron_preserves_write_zero(self):
         original = self.cfg.read_bytes()
         self.command(["bash", str(self.root / "rc.rotshield"), "start"])
-        cron = (self.cron / "rotshield").read_text()
-        self.assertTrue(cron.startswith("17 4 * * 2 root "), cron)
+        cron = (self.config / "rotshield.cron").read_text()
+        self.assertTrue(cron.startswith("17 4 * * 2 ROTSHIELD_SCHEDULED=1 "), cron)
         self.assertIn("ROTSHIELD_SCHEDULED=1", cron)
         self.assertIn(f"{self.plugin}/scripts/scrub.sh run", cron)
         self.assertNotIn("--repair", cron)
         self.assertEqual(self.cfg.read_bytes(), original)
         self.assertEqual(
-            (self.cron / "rotshield-monitor").read_text(),
-            f"* * * * * root {self.plugin}/scripts/notify-monitor.sh\n",
+            cron.splitlines()[-1],
+            f"* * * * * {self.plugin}/scripts/notify-monitor.sh",
         )
         self.command(["bash", str(self.root / "rc.rotshield"), "restart"])
-        self.assertEqual((self.cron / "rotshield").read_text(), cron)
+        self.assertEqual((self.config / "rotshield.cron").read_text(), cron)
+        self.assertEqual((self.root / "effective-cron").read_text(), cron)
         self.assertEqual(self.cfg.read_bytes(), original)
         self.command(["bash", str(self.root / "rc.rotshield"), "stop"])
+        self.assertFalse((self.config / "rotshield.cron").exists())
+        self.assertEqual((self.root / "effective-cron").read_text(), "")
         self.assertEqual(list(self.cron.iterdir()), [])
+
+    def test_cron_presets_disabled_and_legacy_migration(self):
+        for name in ("rotshield", "rotshield-monitor"):
+            (self.cron / name).write_text("legacy\n")
+        for schedule, expression in (
+            ("weekly", "0 3 * * 0"),
+            ("monthly", "0 3 1 * *"),
+            ("disabled", None),
+        ):
+            with self.subTest(schedule=schedule):
+                self.cfg.write_text(f"SCHEDULE='{schedule}'\n")
+                self.command(["bash", str(self.root / "rc.rotshield"), "start"])
+                lines = (self.config / "rotshield.cron").read_text().splitlines()
+                self.assertEqual(
+                    lines[-1], f"* * * * * {self.plugin}/scripts/notify-monitor.sh"
+                )
+                self.assertEqual(len(lines), 2 if expression else 1)
+                if expression:
+                    self.assertEqual(
+                        lines[0],
+                        f"{expression} ROTSHIELD_SCHEDULED=1 {self.plugin}/scripts/scrub.sh run",
+                    )
+                self.assertEqual(
+                    (self.root / "effective-cron").read_text().splitlines(), lines
+                )
+                self.assertEqual(list(self.cron.iterdir()), [])
 
     def summary(self, log, payload):
         file = self.root / "summary.log"
