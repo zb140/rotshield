@@ -6,14 +6,6 @@ PLUGIN_DIR="/usr/local/emhttp/plugins/${PLUGIN}"
 CONFIG_DIR="/boot/config/plugins/${PLUGIN}"
 RC="/etc/rc.d/rc.${PLUGIN}"
 
-# Remove API registration before the package removes the lifecycle script.
-if [ -f "${PLUGIN_DIR}/scripts/api-lifecycle.sh" ]; then
-    if ! bash "${PLUGIN_DIR}/scripts/api-lifecycle.sh" remove; then
-        echo "RotShield API cleanup failed; leaving the plugin installed for retry" >&2
-        exit 1
-    fi
-fi
-
 # 1. Remove the schedule before touching the package.
 "${RC}" stop 2>/dev/null
 rm -f "${CONFIG_DIR}/${PLUGIN}.cron" /etc/cron.d/${PLUGIN} /etc/cron.d/${PLUGIN}-monitor

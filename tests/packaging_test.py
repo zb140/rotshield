@@ -76,10 +76,7 @@ class PackagingTest(unittest.TestCase):
             self.assertNotEqual(
                 enabled[str(RUNTIME / "api/dist/index.js")], b"stale output"
             )
-            self.assertEqual(
-                set(enabled) - api_files,
-                set(core) | {str(RUNTIME / "scripts/api-lifecycle.sh")},
-            )
+            self.assertEqual(set(enabled) - api_files, set(core))
             self.assertFalse(
                 any(
                     "node_modules" in name or "craft-corrupt" in name

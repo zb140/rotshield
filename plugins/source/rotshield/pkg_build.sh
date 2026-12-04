@@ -101,7 +101,6 @@ for path in "${files[@]}"; do
 done
 
 if "$with_api"; then
-    cp --parents -f "$runtime/scripts/api-lifecycle.sh" "$tmpdir/"
     api_src="${PLUGIN_DIR}/../unraid-plugin/api"
     api_build="$tmpdir/api-build"
     api_payload="$tmpdir/$runtime/api"
