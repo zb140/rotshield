@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import shutil
+import socket
 import subprocess
 import tarfile
 import tempfile
@@ -82,10 +83,27 @@ start) touch "$TEST_RUNNING"; if [ -f "$TEST_FAIL" ]; then rm "$TEST_FAIL"; exit
 esac
 """)
         self.cli.chmod(0o755)
-        self.pm2 = self.nodes / ".bin/pm2"
-        self.pm2.parent.mkdir()
+        self.proc = self.root / "proc"
+        self.proc.mkdir()
+        daemon = self.proc / str(os.getpid())
+        daemon.mkdir()
+        (daemon / "cmdline").write_bytes(b"PM2 v5: God Daemon (/var/log/.pm2)\0")
+        self.pm2_home = self.root / "var/log/.pm2"
+        self.pm2_home.mkdir(parents=True)
+        (self.pm2_home / "pm2.pid").write_text(str(os.getpid()))
+        self.sockets = []
+        for name in ("rpc.sock", "pub.sock"):
+            sock = socket.socket(socket.AF_UNIX)
+            sock.bind(str(self.pm2_home / name))
+            self.sockets.append(sock)
+            self.addCleanup(sock.close)
+        self.node = self.bin / "node"
+        self.node.write_text('#!/bin/sh\necho "$*" >> "$TEST_NODE_LOG"\nexec "$@"\n')
+        self.node.chmod(0o755)
+        self.pm2 = self.nodes / "pm2/bin/pm2"
+        self.pm2.parent.mkdir(parents=True)
         self.pm2.write_text("""#!/bin/bash
-[ "$PM2_HOME" = "$TEST_PM2_HOME" ] && [ "$1" = jlist ] || exit 2
+[ "$PM2_HOME" = "$TEST_PM2_HOME" ] && [ "$PM2_DISCRETE_MODE" = true ] && [ "$1" = jlist ] || exit 2
 echo jlist >> "$TEST_PM2_LOG"
 if [ -f "$TEST_RESTARTED" ]; then echo invalid; exit 0; fi
 if [ -f "$TEST_PM2_SEQUENCE" ]; then
@@ -106,6 +124,7 @@ if [ -f "$TEST_RUNNING" ]; then echo '[{"name":"unraid-api","pid":123,"pm2_env":
             TEST_CONFIG=str(self.config),
             TEST_PM2_HOME=str(self.root / "var/log/.pm2"),
             TEST_PM2_LOG=str(self.root / "pm2.log"),
+            TEST_NODE_LOG=str(self.root / "node.log"),
             TEST_PM2_SEQUENCE=str(self.root / "pm2-sequence"),
             TEST_RESTARTED=str(self.root / "restarted"),
             TEST_LOG=str(self.root / "cli.log"),
@@ -126,6 +145,72 @@ if [ -f "$TEST_RUNNING" ]; then echo '[{"name":"unraid-api","pid":123,"pm2_env":
         )
         self.assertEqual(p.returncode == 0, success, p.stderr)
         return p
+
+    def test_cold_boot_prepares_without_invoking_pm2(self):
+        shutil.rmtree(self.pm2_home)
+        shutil.rmtree(self.proc / str(os.getpid()))
+        result = self.run_action("install")
+        self.assertIn("PM2 environment uninitialized", result.stderr)
+        self.assertIn("activation not verified", result.stderr)
+        self.assertFalse((self.root / "pm2.log").exists())
+        self.assertFalse((self.root / "node.log").exists())
+        self.assertFalse((self.root / "cli.log").exists())
+        self.assertEqual(
+            json.loads((self.home / "package.json").read_text())["peerDependencies"][
+                NAME
+            ],
+            "0.2.0",
+        )
+        shutil.rmtree(self.nodes)
+        with tarfile.open(self.archive) as tar:
+            tar.extractall(self.home, filter="data")
+        self.assertEqual((self.nodes / NAME / "dist/index.js").read_text(), "payload")
+        self.assertIn(NAME, json.loads(self.config.read_text())["plugins"])
+        self.assertEqual(
+            json.loads((self.home / "package.json").read_text())["peerDependencies"][
+                NAME
+            ],
+            "0.2.0",
+        )
+
+    def test_absent_pm2_home_with_associated_process_fails_closed(self):
+        shutil.rmtree(self.pm2_home)
+        shutil.rmtree(self.proc / str(os.getpid()))
+        process = self.proc / "123"
+        process.mkdir()
+        for args in (
+            b"PM2 v5: God Daemon (/var/log/.pm2)\0",
+            b"/usr/local/bin/node\0/usr/local/unraid-api/dist/main.js\0",
+            b"/usr/local/bin/node\0/usr/local/unraid-api/dist/index.js\0",
+        ):
+            with self.subTest(args=args):
+                (process / "cmdline").write_bytes(args)
+                result = self.run_action("install", False)
+                self.assertIn("ambiguous PM2 state", result.stderr)
+                self.assertFalse((self.root / "pm2.log").exists())
+                self.assertNotIn(
+                    NAME,
+                    json.loads((self.home / "package.json").read_text())[
+                        "peerDependencies"
+                    ],
+                )
+
+    def test_partial_pm2_environment_fails_closed(self):
+        (self.pm2_home / "rpc.sock").unlink()
+        result = self.run_action("install", False)
+        self.assertIn("ambiguous PM2 state", result.stderr)
+        self.assertFalse((self.root / "pm2.log").exists())
+
+    def test_reused_daemon_pid_fails_closed(self):
+        (self.proc / str(os.getpid()) / "cmdline").write_bytes(b"unrelated\0")
+        result = self.run_action("install", False)
+        self.assertIn("ambiguous PM2 state", result.stderr)
+        self.assertFalse((self.root / "pm2.log").exists())
+
+    def test_native_node_runs_pm2(self):
+        self.running.touch()
+        self.run_action("install")
+        self.assertIn(str(self.pm2) + " jlist", (self.root / "node.log").read_text())
 
     def test_install_restore_idempotence_remove(self):
         self.running.touch()

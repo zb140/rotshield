@@ -17,7 +17,10 @@ payload="$root/usr/local/emhttp/plugins/rotshield/api"
 config="$root/boot/config/plugins/dynamix.my.servers/configs/api.json"
 vendor="$root/usr/local/share/dynamix.unraid.net/config/vendor_archive.json"
 cli="$root/usr/local/bin/unraid-api"
-pm2="$nodes/.bin/pm2"
+pm2="$nodes/pm2/bin/pm2"
+node="$root/usr/local/bin/node"
+pm2_home="$root/var/log/.pm2"
+proc="${root}/proc"
 [[ -f $home/package.json && -d $nodes && -x $cli ]] || exit 0
 [[ $mode != install || -f $payload/package.json ]] || exit 0
 for cmd in jq tar xz flock timeout; do command -v "$cmd" >/dev/null || {
@@ -138,8 +141,45 @@ atomic_copy() {
     }
 }
 service_state() {
-    local json
-    json=$(PM2_HOME="$root/var/log/.pm2" timeout 5 "$pm2" jlist 2>/dev/null) || return 1
+    local json process args pid
+    # Do not let the PM2 client create a daemon during cold boot. A missing
+    # home is safe only when procfs shows no PM2 or API process either.
+    if [[ ! -e $pm2_home && ! -L $pm2_home ]]; then
+        [[ -d $proc && -r $proc ]] || {
+            echo 'RotShield API: ambiguous PM2 state' >&2
+            return 1
+        }
+        for process in "$proc"/[0-9]*; do
+            [[ -d $process ]] || continue
+            if ! args=$(tr '\0' '\n' <"$process/cmdline" 2>/dev/null); then
+                [[ ! -d $process ]] && continue
+                echo 'RotShield API: ambiguous PM2 state' >&2
+                return 1
+            fi
+            if grep -Eiq '(^|/|[[:space:]])(PM2([[:space:]]|$|/)|pm2(/|$|[[:space:]])|unraid-api($|/|[[:space:]]))|/unraid-api/' <<<"$args"; then
+                echo 'RotShield API: ambiguous PM2 state' >&2
+                return 1
+            fi
+        done
+        echo 'RotShield API: PM2 environment uninitialized; preparing offline' >&2
+        echo stopped
+        return 0
+    fi
+    if [[ ! -d $pm2_home || ! -r $pm2_home/pm2.pid || ! -S $pm2_home/rpc.sock || ! -S $pm2_home/pub.sock ]]; then
+        echo 'RotShield API: ambiguous PM2 state' >&2
+        return 1
+    fi
+    pid=$(cat "$pm2_home/pm2.pid")
+    if [[ ! $pid =~ ^[1-9][0-9]*$ ]] || ! kill -0 "$pid" 2>/dev/null ||
+        ! args=$(tr '\0' '\n' <"$proc/$pid/cmdline" 2>/dev/null) ||
+        [[ $args != *"PM2"*"God Daemon"*"/var/log/.pm2"* ]]; then
+        echo 'RotShield API: ambiguous PM2 state' >&2
+        return 1
+    fi
+    json=$(PM2_HOME="$pm2_home" PM2_DISCRETE_MODE=true PATH="$root/usr/local/bin:$PATH" timeout 5 "$node" "$pm2" jlist 2>/dev/null) || {
+        echo 'RotShield API: PM2 query failed' >&2
+        return 1
+    }
     jq -er '
         if type != "array" or (all(.[]; type == "object" and (.name | type == "string")) | not) then error("invalid")
         else [ .[] | select(.name == "unraid-api") ] |
@@ -148,7 +188,10 @@ service_state() {
             elif .[0].pm2_env.status == "stopped" then "stopped"
             elif .[0].pm2_env.status == "online" and (.[0].pid | type == "number" and . > 0 and . == floor) then "online:\(.[0].pid)"
             else error("unknown") end
-        end' <<<"$json" 2>/dev/null
+        end' <<<"$json" 2>/dev/null || {
+        echo 'RotShield API: invalid or ambiguous PM2 response' >&2
+        return 1
+    }
 }
 wait_online() {
     local state i stable=0 previous=''
